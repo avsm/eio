@@ -5,10 +5,11 @@ open Std
 type t = {
   mutable buf : Cstruct.buffer;
   mutable pos : int;
-  mutable len : int;
+  mutable len : int;                         (* Usable bytes in [buf] (excluding [overflow]) *)
   mutable flow : Flow.source_ty r option;    (* None if we've seen eof *)
   mutable consumed : int;                    (* Total bytes consumed so far *)
   mutable max_size : int;
+  mutable overflow : int;                    (* Bytes excluded from [len] due to [max_size] *)
 }
 
 type 'a parser = t -> 'a
@@ -44,18 +45,18 @@ end
 
 open Syntax
 
-let capacity t = Bigarray.Array1.dim t.buf
+let capacity t = min t.max_size (Bigarray.Array1.dim t.buf)
 
 let of_flow ?initial_size ~max_size flow =
   let flow = (flow :> Flow.source_ty r) in
   if max_size <= 0 then Fmt.invalid_arg "Max size %d should be positive" max_size;
   let initial_size = Option.value initial_size ~default:(min 4096 max_size) in
   let buf = Bigarray.(Array1.create char c_layout initial_size) in
-  { buf; pos = 0; len = 0; flow = Some flow; max_size; consumed = 0 }
+  { buf; pos = 0; len = 0; flow = Some flow; max_size; overflow = 0; consumed = 0 }
 
 let of_buffer buf =
   let len = Bigarray.Array1.dim buf in
-  { buf; pos = 0; len; flow = None; max_size = max_int; consumed = 0 }
+  { buf; pos = 0; len; flow = None; max_size = max_int; overflow = 0; consumed = 0 }
 
 let of_string s =
   let len = String.length s in
@@ -79,63 +80,74 @@ let consume_all t =
   t.consumed <- t.consumed + t.len;
   t.len <- 0
 
-let buffered_bytes t = t.len
+let buffered_bytes t = t.len + t.overflow
 
 let consumed_bytes t = t.consumed
+
+let update_overflow t =
+  let real_len = t.len + t.overflow in
+  t.len <- min real_len t.max_size;
+  t.overflow <- real_len - t.len
 
 let max_size t = t.max_size
 
 let set_max_size t max_size =
   if max_size <= 0 then Fmt.invalid_arg "Max size %d should be positive" max_size;
-  t.max_size <- max_size
+  t.max_size <- max_size;
+  update_overflow t
 
 let eof_seen t = t.flow = None
 
 let ensure_slow_path t n =
   assert (n >= 0);
   if n > t.max_size then raise Buffer_limit_exceeded;
-  (* We don't have enough data yet, so we'll need to do a read. *)
-  match t.flow with
-  | None -> raise End_of_file
-  | Some flow ->
-    (* If the buffer is empty, we might as well use all of it: *)
-    if t.len = 0 then t.pos <- 0;
-    let () =
-      let cap = capacity t in
-      if n > cap then (
-        (* [n] bytes won't fit. We need to resize the buffer. *)
-        let new_size = max n (min t.max_size (cap * 2)) in
-        let new_buf = Bigarray.(Array1.create char c_layout new_size) in
-        Cstruct.blit
-          (peek t) 0
-          (Cstruct.of_bigarray new_buf) 0
-          t.len;
-        t.pos <- 0;
-        t.buf <- new_buf
-      ) else if t.pos + n > cap then (
-        (* [n] bytes will fit in the existing buffer, but we need to compact it first. *)
-        Cstruct.blit
-          (peek t) 0
-          (Cstruct.of_bigarray t.buf) 0
-          t.len;
-        t.pos <- 0
-      )
-    in
-    try
-      while t.len < n do
-        let avail = min (capacity t - t.pos - t.len) (t.max_size - t.len) in
-        let free_space = Cstruct.of_bigarray t.buf ~off:(t.pos + t.len) ~len:avail in
-        assert (t.len + Cstruct.length free_space >= n);
-        let got = Flow.single_read flow free_space in
-        t.len <- t.len + got
-      done;
-      assert (buffered_bytes t >= n)
-    with End_of_file ->
-      t.flow <- None;
-      raise End_of_file
+  if t.overflow > 0 then update_overflow t;
+  if t.len < n then (
+    (* We don't have enough data yet, so we'll need to do a read. *)
+    match t.flow with
+    | None -> raise End_of_file
+    | Some flow ->
+      (* If the buffer is empty, we might as well use all of it: *)
+      if t.len = 0 then t.pos <- 0;
+      let () =
+        let cap = capacity t in
+        if n > cap then (
+          (* [n] bytes won't fit. We need to resize the buffer. *)
+          let new_size = max n (min t.max_size (cap * 2)) in
+          let new_buf = Bigarray.(Array1.create char c_layout new_size) in
+          Cstruct.blit
+            (peek t) 0
+            (Cstruct.of_bigarray new_buf) 0
+            t.len;
+          t.pos <- 0;
+          t.buf <- new_buf
+        ) else if t.pos + n > cap then (
+          (* [n] bytes will fit in the existing buffer, but we need to compact it first. *)
+          Cstruct.blit
+            (peek t) 0
+            (Cstruct.of_bigarray t.buf) 0
+            t.len;
+          t.pos <- 0
+        )
+      in
+      try
+        while t.len < n do
+          let free_space =
+            let off = t.pos + t.len in
+            let len = capacity t - off in
+            Cstruct.of_bigarray t.buf ~off ~len
+          in
+          assert (t.len + Cstruct.length free_space >= n);
+          let got = Flow.single_read flow free_space in
+          t.len <- t.len + got
+        done;
+        assert (buffered_bytes t >= n)
+      with End_of_file ->
+        t.flow <- None;
+        raise End_of_file
+  )
 
 let ensure t n =
-  if n > t.max_size then raise Buffer_limit_exceeded;
   if t.len < n then ensure_slow_path t n
 
 module F = struct
@@ -280,13 +292,11 @@ let string s t =
   let rec aux i =
     if i = String.length s then (
       consume t i
-    ) else if i >= t.max_size then (
-      raise Buffer_limit_exceeded
     ) else if i < t.len then (
       if get t i = s.[i] then aux (i + 1)
       else (
         let buf = peek t in
-        let len = min (String.length s) (min (Cstruct.length buf) t.max_size) in
+        let len = min (String.length s) (Cstruct.length buf) in
         Fmt.failwith "Expected %S but got %S"
           s
           (Cstruct.to_string buf ~off:0 ~len)
@@ -309,9 +319,7 @@ let take_all t =
 
 let count_while p t =
   let rec aux i =
-    if i >= t.max_size then (
-      raise Buffer_limit_exceeded
-    ) else if i < t.len then (
+    if i < t.len then (
       if p (get t i) then aux (i + 1)
       else i
     ) else (
@@ -361,7 +369,7 @@ let rec skip n t =
   ) else (
     let n = n - t.len in
     consume_all t;
-    ensure t (max 1 (min n (min (capacity t) t.max_size)));
+    ensure t (min n (capacity t));
     skip n t
   )
 
@@ -376,9 +384,7 @@ let skip n t =
 let line t =
   (* Return the index of the first '\n', reading more data as needed. *)
   let rec aux i =
-    if i >= t.max_size then (
-      raise Buffer_limit_exceeded
-    ) else if i = t.len then (
+    if i = t.len then (
       ensure t (t.len + 1);
       aux i
     ) else if get t i = '\n' then (
@@ -399,7 +405,7 @@ let line t =
     line
 
 let at_end_of_input t =
-  if t.len = 0 && eof_seen t then true
+  if buffered_bytes t = 0 && eof_seen t then true
   else (
     match ensure t 1 with
     | () -> false
